@@ -1,0 +1,30 @@
+name: Pictures
+on: {push: {branches: [ci/verify-gemini]}}
+permissions: {contents: read, actions: read}
+jobs:
+  pictures:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          gh run download 52018445183 -n server -n scene -R "$GITHUB_REPOSITORY" -D dl
+          mv dl/scene/settings-system-scene dl/server/server.tgz .
+          sudo apt-get update -q && sudo apt-get install -qy libasound2-dev libfontconfig1 libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 mesa-vulkan-drivers fonts-inter
+          tar -xzf server.tgz && chmod +x settings-system-scene && mkdir shots
+          export PATH="$PWD/server:$PATH" PAGE=voice HEIGHT=800
+          go() { apps/desktop-rune/scripts/test-server.sh "$PWD/settings-system-scene" --realtime "$@" 2>&1 | tail -400; }
+          go --at 8 --snap shots/page.png
+          go --at 8 --tree > shots/tree.txt || true
+          for k in voice-destination voice-destination/trigger voice-destination-trigger; do
+            echo "[{\"t\":6,\"type\":\"click\",\"key\":\"$k\"}]" > m.json
+            go --at 9 --script m.json --snap shots/menu.png; go --at 9 --script m.json --tree > shots/menu-tree.txt
+            [ -f shots/menu.png ] || continue
+            for i in gemini:local voice-destination/gemini:local; do
+              echo "[{\"t\":6,\"type\":\"click\",\"key\":\"$k\"},{\"t\":8,\"type\":\"click\",\"key\":\"$i\"}]" > k.json
+              go --at 11 --script k.json --snap shots/key.png; [ -f shots/key.png ] && break
+            done; break
+          done; ls shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: shots, path: shots}
