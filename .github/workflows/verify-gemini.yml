@@ -1,0 +1,109 @@
+name: Verify Gemini
+on:
+  push:
+    branches: [ci/verify-gemini]
+permissions:
+  contents: read
+concurrency:
+  group: verify-gemini
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_STRIP: symbols
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults: {run: {working-directory: apps/desktop-rune}}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev mesa-vulkan-drivers
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: {workspaces: apps/desktop-rune, cache-on-failure: true}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --no-deps
+      - run: cargo test --locked --tests -p t3-prefs -p t3-settings-general -p t3-settings-system -p t3-settings-tools
+      - run: cargo build --locked -p t3-settings-system --example settings-system-scene
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: scene, path: apps/desktop-rune/target/debug/examples/settings-system-scene}
+  server-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
+        with: {version: '1.9.0', node-version: '26.15.1', run-install: false, cache: false}
+      - name: Checkout pinned server
+        run: |
+          mkdir "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src" && git init -q
+          git fetch -q --depth=1 https://github.com/vkpdeveloper/t3code.git "$(cat "$GITHUB_WORKSPACE/scripts/server-rev")"
+          git checkout -q FETCH_HEAD
+          git apply "$GITHUB_WORKSPACE"/scripts/server-patches/*.patch
+          git diff --name-only > "$RUNNER_TEMP/changed"
+          vp install --frozen-lockfile
+      - name: Format
+        run: cd "$RUNNER_TEMP/src" && xargs vp fmt --check < "$RUNNER_TEMP/changed" || { xargs vp fmt < "$RUNNER_TEMP/changed"; git diff > "$RUNNER_TEMP/formatted.patch"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with: {name: formatted-patch, path: "${{ runner.temp }}/formatted.patch"}
+      - name: Lint and types
+        if: always()
+        run: cd "$RUNNER_TEMP/src" && xargs npx effect-tsgo vp check < "$RUNNER_TEMP/changed"
+      - name: Server tests
+        if: always()
+        run: cd "$RUNNER_TEMP/src/apps/server" && vp test run src/speech src/serverSettings.test.ts src/policy src/sourceControl/sourceControlHostSecrets.test.ts
+      - name: Contract tests
+        if: always()
+        run: cd "$RUNNER_TEMP/src/packages/contracts" && vp test run && cd ../shared && vp test run src/httpObservability.test.ts
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
+        with: {version: '1.9.0', node-version: '26.15.1', run-install: false, cache: false}
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev imagemagick desktop-file-utils
+          scripts/appimage-tools.sh "$RUNNER_TEMP/appimage"
+          echo "$RUNNER_TEMP/appimage" >> "$GITHUB_PATH"
+      - run: scripts/build-server.sh
+      - name: Drive the bundled server
+        run: PATH="$PWD/server:$PATH" apps/desktop-rune/scripts/test-server.sh .github/verify/server.sh
+      - run: tar -czf server.tgz server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: server, path: server.tgz, compression-level: 0}
+      - run: cd apps/desktop-rune && rustup toolchain install && cargo build --release --locked
+      - run: scripts/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: linux-x64, compression-level: 0, path: "out/*.deb\nout/*.AppImage"}
+  pictures:
+    needs: [client, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: server}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: scene}
+      - run: |
+          sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1 libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 mesa-vulkan-drivers
+          tar -xzf server.tgz && chmod +x settings-system-scene && mkdir shots
+          export PATH="$PWD/server:$PATH" PAGE=voice HEIGHT=700
+          for shot in menu key; do
+            apps/desktop-rune/scripts/test-server.sh "$PWD/settings-system-scene" --realtime --at 9 --script ".github/verify/$shot.json" --snap "shots/$shot.png" || echo "::warning::$shot failed"
+          done
+          ls shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: shots, path: shots}
